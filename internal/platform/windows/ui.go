@@ -1,0 +1,263 @@
+//go:build windows && amd64
+
+package windows
+
+import (
+	"fmt"
+	"unsafe"
+
+	w "golang.org/x/sys/windows"
+)
+
+var (
+	gdi          = w.NewLazySystemDLL("gdi32.dll")
+	pRegClass    = user32.NewProc("RegisterClassExW")
+	pCreate      = user32.NewProc("CreateWindowExW")
+	pDestroy     = user32.NewProc("DestroyWindow")
+	pDefProc     = user32.NewProc("DefWindowProcW")
+	pBeginPaint  = user32.NewProc("BeginPaint")
+	pEndPaint    = user32.NewProc("EndPaint")
+	pInvalidate  = user32.NewProc("InvalidateRect")
+	pClientRect  = user32.NewProc("GetClientRect")
+	pFillRect    = user32.NewProc("FillRect")
+	pDrawText    = user32.NewProc("DrawTextW")
+	pDpi         = user32.NewProc("GetDpiForWindow")
+	pMonitor     = user32.NewProc("MonitorFromWindow")
+	pMonitorInfo = user32.NewProc("GetMonitorInfoW")
+	pForeground  = user32.NewProc("GetForegroundWindow")
+	pPost        = user32.NewProc("PostMessageW")
+	pDispatch    = user32.NewProc("DispatchMessageW")
+	pBrush       = gdi.NewProc("CreateSolidBrush")
+	pFont        = gdi.NewProc("CreateFontW")
+	pSelect      = gdi.NewProc("SelectObject")
+	pDelete      = gdi.NewProc("DeleteObject")
+	pBkMode      = gdi.NewProc("SetBkMode")
+	pTextColor   = gdi.NewProc("SetTextColor")
+)
+
+// Strip is a non-activating tab bar owned by this process.
+type Strip struct {
+	hwnd   uintptr
+	Tabs   func() (titles []string, active int)
+	Click  func(index int)
+	Middle func(index int)
+	Right  func(index int)
+}
+
+var strips = map[uintptr]*Strip{}
+
+type wndClass struct {
+	size, style                        uint32
+	proc                               uintptr
+	clsExtra, wndExtra                 int32
+	instance, icon, cursor, background uintptr
+	menu, name                         *uint16
+	iconSm                             uintptr
+}
+
+var className, _ = w.UTF16PtrFromString("TabbyStrip")
+
+// Init registers the strip window class. Call once.
+func Init() error {
+	c := wndClass{proc: w.NewCallback(stripProc), name: className}
+	c.size = uint32(unsafe.Sizeof(c))
+	if r, _, e := pRegClass.Call(uintptr(unsafe.Pointer(&c))); r == 0 {
+		return fmt.Errorf("RegisterClassEx: %w", e)
+	}
+	return nil
+}
+
+func NewStrip() (*Strip, error) {
+	// TOOLWINDOW|NOACTIVATE, WS_POPUP
+	h, _, e := pCreate.Call(0x08000080, uintptr(unsafe.Pointer(className)), 0, 0x80000000, 0, 0, 0, 0, 0, 0, 0, 0)
+	if h == 0 {
+		return nil, fmt.Errorf("CreateWindowEx: %w", e)
+	}
+	s := &Strip{hwnd: h}
+	strips[h] = s
+	return s, nil
+}
+
+func (s *Strip) Close() { delete(strips, s.hwnd); pDestroy.Call(s.hwnd) }
+
+func (s *Strip) Hide() { pShowWindow.Call(s.hwnd, 0) }
+
+// Place puts the strip above target's frame, just over target in z-order.
+func (s *Strip) Place(target uintptr, b Rect) {
+	h := Height(target)
+	after, _, _ := pGetWindow.Call(target, 3) // GW_HWNDPREV
+	if after == s.hwnd {
+		after, _, _ = pGetWindow.Call(s.hwnd, 3)
+	}
+	exStyle := int32(-20)
+	if ex, _, _ := pGetWindowLongPtr.Call(after, uintptr(exStyle)); ex&8 != 0 {
+		after = 0 // never become topmost
+	}
+	pSetWindowPos.Call(s.hwnd, after, uintptr(b.Left), uintptr(b.Top-h), uintptr(b.Right-b.Left), uintptr(h), 0x50) // NOACTIVATE|SHOWWINDOW
+	pInvalidate.Call(s.hwnd, 0, 1)
+}
+
+// Height is the strip height in pixels for the target's DPI.
+func Height(target uintptr) int32 {
+	d, _, _ := pDpi.Call(target)
+	if d == 0 {
+		d = 96
+	}
+	return int32(32 * d / 96)
+}
+
+// Fit leaves room for the strip inside the monitor's work area.
+func Fit(target uintptr, b Rect) Rect {
+	mi := struct {
+		size          uint32
+		monitor, work Rect
+		flags         uint32
+	}{size: 40}
+	m, _, _ := pMonitor.Call(target, 2)
+	if r, _, _ := pMonitorInfo.Call(m, uintptr(unsafe.Pointer(&mi))); r != 0 {
+		b.Top = max(b.Top, mi.work.Top+Height(target))
+		b.Bottom = min(b.Bottom, mi.work.Bottom)
+	}
+	return b
+}
+
+func stripProc(h, message, wp, lp uintptr) uintptr {
+	s := strips[h]
+	if s != nil && s.Tabs != nil {
+		switch message {
+		case 0x21: // WM_MOUSEACTIVATE
+			return 3 // MA_NOACTIVATE
+		case 0xF: // WM_PAINT
+			s.paint()
+			return 0
+		case 0x202, 0x208, 0x205: // left, middle, right button up
+			titles, _ := s.Tabs()
+			var r Rect
+			pClientRect.Call(h, uintptr(unsafe.Pointer(&r)))
+			x := int32(int16(lp))
+			if len(titles) > 0 && x >= 0 && x < r.Right {
+				i := int(x) * len(titles) / int(r.Right)
+				map[uintptr]func(int){0x202: s.Click, 0x208: s.Middle, 0x205: s.Right}[message](i)
+			}
+			return 0
+		}
+	}
+	r, _, _ := pDefProc.Call(h, message, wp, lp)
+	return r
+}
+
+func (s *Strip) paint() {
+	var ps [72]byte // PAINTSTRUCT
+	dc, _, _ := pBeginPaint.Call(s.hwnd, uintptr(unsafe.Pointer(&ps)))
+	defer pEndPaint.Call(s.hwnd, uintptr(unsafe.Pointer(&ps)))
+	var r Rect
+	pClientRect.Call(s.hwnd, uintptr(unsafe.Pointer(&r)))
+	titles, active := s.Tabs()
+	face, _ := w.UTF16PtrFromString("Segoe UI")
+	size := -(r.Bottom * 7 / 16)
+	font, _, _ := pFont.Call(uintptr(size), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(face)))
+	old, _, _ := pSelect.Call(dc, font)
+	defer func() { pSelect.Call(dc, old); pDelete.Call(font) }()
+	pBkMode.Call(dc, 1)
+	pTextColor.Call(dc, 0xF0F0F0)
+	for i, title := range titles {
+		n := int32(len(titles))
+		tab := Rect{r.Right * int32(i) / n, 0, r.Right * int32(i+1) / n, r.Bottom}
+		color := uintptr(0x262626)
+		if i == active {
+			color = 0x484848
+		}
+		b, _, _ := pBrush.Call(color)
+		pFillRect.Call(dc, uintptr(unsafe.Pointer(&tab)), b)
+		pDelete.Call(b)
+		tab.Left += 10
+		tab.Right -= 6
+		t, _ := w.UTF16FromString(title)
+		// SINGLELINE|VCENTER|END_ELLIPSIS|NOPREFIX
+		pDrawText.Call(dc, uintptr(unsafe.Pointer(&t[0])), ^uintptr(0), uintptr(unsafe.Pointer(&tab)), 0x8824)
+	}
+}
+
+func Foreground() uintptr      { h, _, _ := pForeground.Call(); return h }
+func CloseWindow(h uintptr)    { pPost.Call(h, 0x10, 0, 0) } // WM_CLOSE, never kill
+func Maximized(h uintptr) bool { return is(pIsZoomed, h) }
+
+// Hidden reports minimized or cloaked (e.g. on another virtual desktop).
+func Hidden(h uintptr) bool {
+	var cloaked uint32
+	pDwmGetWindowAttrib.Call(h, 14, uintptr(unsafe.Pointer(&cloaked)), 4)
+	return cloaked != 0 || Minimized(h)
+}
+
+func Title(h uintptr) string {
+	var t [256]uint16
+	pGetWindowText.Call(h, uintptr(unsafe.Pointer(&t[0])), uintptr(len(t)))
+	return w.UTF16ToString(t[:])
+}
+
+type msg struct {
+	hwnd           uintptr
+	message        uint32
+	wParam, lParam uintptr
+	time           uint32
+	x, y           int32
+}
+
+const (
+	HotkeyNext = iota + 1
+	HotkeyPrev
+	HotkeyClose
+	HotkeyQuit
+)
+
+const (
+	EventForeground = 0x3
+	EventDestroy    = 0x8001
+	EventShow       = 0x8002
+	EventHide       = 0x8003
+)
+
+// Run pumps messages until quit. The caller must have locked the OS thread.
+// Window events are queued first, so event is never re-entered.
+func Run(ready func(stop func()), hotkey func(id int), event func(ev uint32, h uintptr)) error {
+	// Ctrl+Alt + PageDown, PageUp, W, End
+	for i, vk := range []uintptr{0x22, 0x21, 'W', 0x23} {
+		if r, _, e := pRegisterHotKey.Call(0, uintptr(i+1), 0x4003, vk); r == 0 {
+			return fmt.Errorf("register hotkey %d (already in use?): %w", i+1, e)
+		}
+	}
+	tid := w.GetCurrentThreadId()
+	cb := w.NewCallback(func(_, ev, h, object, child, _, _ uintptr) uintptr {
+		if int32(object) == 0 && int32(child) == 0 && h != 0 {
+			pPostThreadMessage.Call(uintptr(tid), 0x8000, ev, h)
+		}
+		return 0
+	})
+	for _, r := range [][2]uintptr{{0x3, 0x17}, {0x8001, 0x800C}, {0x8017, 0x8018}} {
+		hook, _, e := pSetWinEventHook.Call(r[0], r[1], 0, cb, 0, 0, 2)
+		if hook == 0 {
+			return fmt.Errorf("SetWinEventHook: %w", e)
+		}
+		defer pUnhookWinEvent.Call(hook)
+	}
+	var m msg
+	pm := uintptr(unsafe.Pointer(&m))
+	ready(func() { pPostThreadMessage.Call(uintptr(tid), 0x12, 0, 0) })
+	for {
+		r, _, e := pGetMessage.Call(pm, 0, 0, 0)
+		switch {
+		case int32(r) == 0:
+			return nil
+		case int32(r) == -1:
+			return e
+		case m.message == 0x312 && m.wParam == HotkeyQuit:
+			return nil
+		case m.message == 0x312:
+			hotkey(int(m.wParam))
+		case m.message == 0x8000 && m.hwnd == 0:
+			event(uint32(m.wParam), m.lParam)
+		default:
+			pDispatch.Call(pm)
+		}
+	}
+}
