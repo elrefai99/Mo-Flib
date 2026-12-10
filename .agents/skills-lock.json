@@ -1,0 +1,33 @@
+{
+  "skills": {
+    "code-reviewer": {
+      "commit": "942a32a3ae93115d097789ce6337f2a458811b28",
+      "computedHash": "4e290de869bcfca94c2baff4aabc37b0d5a117269eeff2d4a6d6162e2eeac78d",
+      "skillPath": "skills/code-reviewer/SKILL.md",
+      "source": "elrefai99/skills",
+      "sourceType": "github"
+    },
+    "create-pr": {
+      "commit": "942a32a3ae93115d097789ce6337f2a458811b28",
+      "computedHash": "5d87b020c9dc6c26e36d685198211d3609f99943c718da223b223d3a80cead37",
+      "skillPath": "skills/ebi-pr/SKILL.md",
+      "source": "elrefai99/skills",
+      "sourceType": "github"
+    },
+    "fix-issues": {
+      "commit": "942a32a3ae93115d097789ce6337f2a458811b28",
+      "computedHash": "42b8edee24c681c0128eee4a4bf48407fa77fcaae46c041e86d57bea592524e5",
+      "skillPath": "skills/fix-issues/SKILL.md",
+      "source": "elrefai99/skills",
+      "sourceType": "github"
+    },
+    "multi-agents": {
+      "commit": "942a32a3ae93115d097789ce6337f2a458811b28",
+      "computedHash": "eabdd211db2a59e9851e1c743444affece2991b27f0491e3c90c201870849fb8",
+      "skillPath": "skills/multi-agents/SKILL.md",
+      "source": "elrefai99/skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
