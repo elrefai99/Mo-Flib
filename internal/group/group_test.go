@@ -35,6 +35,15 @@ func TestRemove(t *testing.T) {
 	}
 }
 
+func TestRemoveActiveChoosesNextTab(t *testing.T) {
+	g := New(1, 2, 3)
+	g.Select(2)
+	g.Remove(2)
+	if got := active(g); got != 3 {
+		t.Fatalf("active after closing selected tab = %d, want 3", got)
+	}
+}
+
 func TestSelect(t *testing.T) {
 	g := New(1, 2)
 	if !g.Select(2) || active(g) != 2 || g.Select(7) {
