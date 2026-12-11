@@ -1,0 +1,38 @@
+{
+  "name": "mo-filb-projects",
+  "displayName": "Mo-Filb Projects",
+  "description": "Switch between grouped VS Code project windows from Explorer.",
+  "version": "0.1.0",
+  "publisher": "mofilb",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Other"],
+  "main": "./extension.js",
+  "activationEvents": ["onView:moFilb.projects"],
+  "contributes": {
+    "views": { "explorer": [{ "id": "moFilb.projects", "name": "Projects" }] },
+    "commands": [
+      { "command": "moFilb.refresh", "title": "Refresh Projects" },
+      { "command": "moFilb.activate", "title": "Activate Project" },
+      { "command": "moFilb.close", "title": "Close Project Window" },
+      { "command": "moFilb.detach", "title": "Detach Project Window" }
+    ],
+    "configuration": {
+      "title": "Mo-Filb Projects",
+      "properties": {
+        "moFilb.backendPath": {
+          "type": "string",
+          "default": "${extensionPath}/bin/tabby.exe",
+          "description": "Path to the Mo-Filb Go backend executable."
+        }
+      }
+    },
+    "menus": {
+      "view/title": [{ "command": "moFilb.refresh", "when": "view == moFilb.projects", "group": "navigation" }],
+      "view/item/context": [
+        { "command": "moFilb.activate", "when": "view == moFilb.projects", "group": "inline" },
+        { "command": "moFilb.close", "when": "view == moFilb.projects", "group": "inline" },
+        { "command": "moFilb.detach", "when": "view == moFilb.projects", "group": "inline" }
+      ]
+    }
+  }
+}

@@ -117,10 +117,11 @@ func (a *app) add(key string, h uintptr) {
 			return
 		}
 		t = &tabs{key: key, g: group.New(), strip: strip, bounds: b}
-		strip.Tabs = func() (titles []string, active int) {
+		strip.Tabs = func() (titles []string, icons []uintptr, active int) {
 			current, _ := t.g.Active()
 			for i, id := range t.g.IDs() {
 				titles = append(titles, win.Title(uintptr(id)))
+				icons = append(icons, win.Icon(uintptr(id)))
 				if id == current {
 					active = i
 				}
@@ -134,6 +135,11 @@ func (a *app) add(key string, h uintptr) {
 	}
 	a.saved[h], a.member[h] = p, t
 	t.g.Add(group.ID(h))
+	if t.g.Len() > 1 {
+		if err := win.Hide(h); err != nil {
+			slog.Warn("hide new tab", "hwnd", h, "err", err)
+		}
+	}
 	a.sync(t)
 }
 
@@ -163,6 +169,14 @@ func (a *app) show(t *tabs, id group.ID) {
 	if !t.g.Select(id) {
 		return
 	}
+	for _, other := range t.g.IDs() {
+		if other == id {
+			continue
+		}
+		if err := win.Hide(uintptr(other)); err != nil {
+			slog.Warn("hide inactive tab", "hwnd", other, "err", err)
+		}
+	}
 	if err := win.Show(uintptr(id), t.bounds); err != nil {
 		slog.Warn("switch", "err", err)
 	}
@@ -175,6 +189,7 @@ func (a *app) drop(h uintptr) {
 	if t == nil {
 		return
 	}
+	active, _ := t.g.Active()
 	delete(a.member, h)
 	delete(a.saved, h)
 	t.g.Remove(group.ID(h))
@@ -182,6 +197,12 @@ func (a *app) drop(h uintptr) {
 		t.strip.Close()
 		delete(a.groups, t.key)
 		return
+	}
+	if active == group.ID(h) {
+		if next, ok := t.g.Active(); ok {
+			a.show(t, next)
+			return
+		}
 	}
 	a.sync(t)
 }
@@ -221,11 +242,21 @@ func (a *app) event(ev uint32, h uintptr) {
 		a.drop(h)
 		return
 	case win.EventHide:
-		a.drop(h)
+		// Hiding is part of tab switching and minimizing; only destroy removes a tab.
+		if t := a.member[h]; t != nil {
+			a.sync(t)
+		}
 		return
 	case win.EventShow:
 		a.scan()
+		if t := a.member[h]; t != nil {
+			a.sync(t)
+		}
 	case win.EventForeground:
+		// WinEvent callbacks are queued. Ignore stale foreground notifications.
+		if win.Foreground() != h {
+			return
+		}
 		a.scan()
 		if t := a.member[h]; t != nil {
 			if id, _ := t.g.Active(); id != group.ID(h) {

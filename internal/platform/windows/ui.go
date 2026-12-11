@@ -21,6 +21,7 @@ var (
 	pClientRect  = user32.NewProc("GetClientRect")
 	pFillRect    = user32.NewProc("FillRect")
 	pDrawText    = user32.NewProc("DrawTextW")
+	pDrawIcon    = user32.NewProc("DrawIconEx")
 	pDpi         = user32.NewProc("GetDpiForWindow")
 	pMonitor     = user32.NewProc("MonitorFromWindow")
 	pMonitorInfo = user32.NewProc("GetMonitorInfoW")
@@ -38,7 +39,8 @@ var (
 // Strip is a non-activating tab bar owned by this process.
 type Strip struct {
 	hwnd   uintptr
-	Tabs   func() (titles []string, active int)
+	scale  int32
+	Tabs   func() (titles []string, icons []uintptr, active int)
 	Click  func(index int)
 	Middle func(index int)
 	Right  func(index int)
@@ -73,7 +75,7 @@ func NewStrip() (*Strip, error) {
 	if h == 0 {
 		return nil, fmt.Errorf("CreateWindowEx: %w", e)
 	}
-	s := &Strip{hwnd: h}
+	s := &Strip{hwnd: h, scale: 96}
 	strips[h] = s
 	return s, nil
 }
@@ -84,6 +86,11 @@ func (s *Strip) Hide() { pShowWindow.Call(s.hwnd, 0) }
 
 // Place puts the strip above target's frame, just over target in z-order.
 func (s *Strip) Place(target uintptr, b Rect) {
+	dpi, _, _ := pDpi.Call(target)
+	if dpi == 0 {
+		dpi = 96
+	}
+	s.scale = int32(dpi)
 	h := Height(target)
 	after, _, _ := pGetWindow.Call(target, 3) // GW_HWNDPREV
 	if after == s.hwnd {
@@ -103,7 +110,7 @@ func Height(target uintptr) int32 {
 	if d == 0 {
 		d = 96
 	}
-	return int32(32 * d / 96)
+	return int32(26 * d / 96)
 }
 
 // Fit leaves room for the strip inside the monitor's work area.
@@ -131,13 +138,22 @@ func stripProc(h, message, wp, lp uintptr) uintptr {
 			s.paint()
 			return 0
 		case 0x202, 0x208, 0x205: // left, middle, right button up
-			titles, _ := s.Tabs()
+			titles, _, _ := s.Tabs()
 			var r Rect
 			pClientRect.Call(h, uintptr(unsafe.Pointer(&r)))
 			x := int32(int16(lp))
-			if len(titles) > 0 && x >= 0 && x < r.Right {
-				i := int(x) * len(titles) / int(r.Right)
-				map[uintptr]func(int){0x202: s.Click, 0x208: s.Middle, 0x205: s.Right}[message](i)
+			y := int32(int16(lp >> 16))
+			if i, closeHit := hitTab(r, len(titles), s.scale, x, y); i >= 0 {
+				if message == 0x202 && closeHit {
+					if s.Middle != nil {
+						s.Middle(i)
+					}
+				} else {
+					callback := map[uintptr]func(int){0x202: s.Click, 0x208: s.Middle, 0x205: s.Right}[message]
+					if callback != nil {
+						callback(i)
+					}
+				}
 			}
 			return 0
 		}
@@ -152,7 +168,7 @@ func (s *Strip) paint() {
 	defer pEndPaint.Call(s.hwnd, uintptr(unsafe.Pointer(&ps)))
 	var r Rect
 	pClientRect.Call(s.hwnd, uintptr(unsafe.Pointer(&r)))
-	titles, active := s.Tabs()
+	titles, icons, active := s.Tabs()
 	face, _ := w.UTF16PtrFromString("Segoe UI")
 	size := -(r.Bottom * 7 / 16)
 	font, _, _ := pFont.Call(uintptr(size), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(face)))
@@ -160,9 +176,10 @@ func (s *Strip) paint() {
 	defer func() { pSelect.Call(dc, old); pDelete.Call(font) }()
 	pBkMode.Call(dc, 1)
 	pTextColor.Call(dc, 0xF0F0F0)
+	layouts := tabLayouts(r, len(titles), s.scale)
 	for i, title := range titles {
-		n := int32(len(titles))
-		tab := Rect{r.Right * int32(i) / n, 0, r.Right * int32(i+1) / n, r.Bottom}
+		layout := layouts[i]
+		tab := layout.tab
 		color := uintptr(0x262626)
 		if i == active {
 			color = 0x484848
@@ -170,12 +187,64 @@ func (s *Strip) paint() {
 		b, _, _ := pBrush.Call(color)
 		pFillRect.Call(dc, uintptr(unsafe.Pointer(&tab)), b)
 		pDelete.Call(b)
-		tab.Left += 10
-		tab.Right -= 6
+		if i == active {
+			accent := uintptr(0x00D77800)
+			b, _, _ := pBrush.Call(accent)
+			underline := tab
+			underline.Top = max(underline.Top, underline.Bottom-2*max(1, s.scale/96))
+			pFillRect.Call(dc, uintptr(unsafe.Pointer(&underline)), b)
+			pDelete.Call(b)
+		}
 		t, _ := w.UTF16FromString(title)
-		// SINGLELINE|VCENTER|END_ELLIPSIS|NOPREFIX
-		pDrawText.Call(dc, uintptr(unsafe.Pointer(&t[0])), ^uintptr(0), uintptr(unsafe.Pointer(&tab)), 0x8824)
+		// CENTER|SINGLELINE|VCENTER|END_ELLIPSIS|NOPREFIX
+		pDrawText.Call(dc, uintptr(unsafe.Pointer(&t[0])), ^uintptr(0), uintptr(unsafe.Pointer(&layout.title)), 0x8825)
+		if i < len(icons) && icons[i] != 0 {
+			size := max(1, 16*s.scale/96)
+			x := tab.Left + max(1, 4*s.scale/96)
+			y := max(0, (tab.Bottom-size)/2)
+			pDrawIcon.Call(dc, uintptr(x), uintptr(y), uintptr(size), uintptr(size), icons[i], 0, 0, 3) // DI_NORMAL
+		}
+		close, _ := w.UTF16FromString("x")
+		pDrawText.Call(dc, uintptr(unsafe.Pointer(&close[0])), ^uintptr(0), uintptr(unsafe.Pointer(&layout.close)), 0x8825)
 	}
+}
+
+type tabLayout struct{ tab, title, close Rect }
+
+func tabLayouts(client Rect, count int, dpi int32) []tabLayout {
+	if count <= 0 || client.Right <= 0 {
+		return nil
+	}
+	if dpi <= 0 {
+		dpi = 96
+	}
+	gap := max(1, dpi/96)
+	available := max(1, client.Right-gap*int32(count-1))
+	width := min(available/int32(count), int32(220)*dpi/96)
+	if width < 1 {
+		width = 1
+	}
+	total := width*int32(count) + gap*int32(count-1)
+	left := max(0, (client.Right-total)/2)
+	closeWidth := min(width/3, max(20, 24*dpi/96))
+	out := make([]tabLayout, count)
+	for i := range out {
+		l := left + int32(i)*(width+gap)
+		tab := Rect{l, 0, l + width, client.Bottom}
+		close := Rect{tab.Right - closeWidth, 0, tab.Right, client.Bottom}
+		title := Rect{tab.Left + closeWidth, 0, tab.Right - closeWidth, client.Bottom}
+		out[i] = tabLayout{tab, title, close}
+	}
+	return out
+}
+
+func hitTab(client Rect, count int, dpi, x, y int32) (int, bool) {
+	for i, l := range tabLayouts(client, count, dpi) {
+		if x >= l.tab.Left && x < l.tab.Right && y >= l.tab.Top && y < l.tab.Bottom {
+			return i, x >= l.close.Left
+		}
+	}
+	return -1, false
 }
 
 func Foreground() uintptr      { h, _, _ := pForeground.Call(); return h }

@@ -23,6 +23,9 @@ var (
 	pSetPlacement       = user32.NewProc("SetWindowPlacement")
 	pSetWindowPos       = user32.NewProc("SetWindowPos")
 	pShowWindow         = user32.NewProc("ShowWindow")
+	pIsWindow           = user32.NewProc("IsWindow")
+	pIsWindowVisible    = user32.NewProc("IsWindowVisible")
+	pGetClassLongPtr    = user32.NewProc("GetClassLongPtrW")
 	pSetForeground      = user32.NewProc("SetForegroundWindow")
 	pIsIconic           = user32.NewProc("IsIconic")
 	pIsZoomed           = user32.NewProc("IsZoomed")
@@ -99,6 +102,12 @@ func is(p *w.LazyProc, h uintptr) bool { r, _, _ := p.Call(h); return r != 0 }
 
 func Minimized(h uintptr) bool { return is(pIsIconic, h) }
 
+// Icon returns the small class icon for a window, when it provides one.
+func Icon(h uintptr) uintptr {
+	icon, _, _ := pGetClassLongPtr.Call(h, ^uintptr(33)) // GCLP_HICONSM
+	return icon
+}
+
 func Save(h uintptr) (Placement, error) {
 	p := Placement{length: uint32(unsafe.Sizeof(Placement{}))}
 	if r, _, err := pGetPlacement.Call(h, uintptr(unsafe.Pointer(&p))); r == 0 {
@@ -108,9 +117,21 @@ func Save(h uintptr) (Placement, error) {
 }
 
 func Restore(h uintptr, p Placement) {
-	if !is(pIsHung, h) {
+	if is(pIsWindow, h) && !is(pIsHung, h) {
 		pSetPlacement.Call(h, uintptr(unsafe.Pointer(&p)))
 	}
+}
+
+// Hide hides a grouped window without changing its placement or activating another window.
+func Hide(h uintptr) error {
+	if !is(pIsWindow, h) {
+		return fmt.Errorf("window %#x no longer exists", h)
+	}
+	if is(pIsHung, h) {
+		return fmt.Errorf("window %#x is not responding", h)
+	}
+	pShowWindow.Call(h, 0) // SW_HIDE
+	return nil
 }
 
 func rects(h uintptr) (outer, visible Rect, err error) {
@@ -132,10 +153,13 @@ func Bounds(h uintptr) (Rect, error) {
 
 // Show puts a window's visible frame at target, raises it and focuses it.
 func Show(h uintptr, target Rect) error {
+	if !is(pIsWindow, h) {
+		return fmt.Errorf("window %#x no longer exists", h)
+	}
 	if is(pIsHung, h) {
 		return fmt.Errorf("window %#x is not responding", h)
 	}
-	if Minimized(h) || is(pIsZoomed, h) {
+	if Minimized(h) || is(pIsZoomed, h) || !is(pIsWindowVisible, h) {
 		pShowWindow.Call(h, 9) // SW_RESTORE
 	}
 	o, v, err := rects(h)
@@ -146,7 +170,7 @@ func Show(h uintptr, target Rect) error {
 	y := target.Top - (v.Top - o.Top)
 	cx := target.Right + (o.Right - v.Right) - x
 	cy := target.Bottom + (o.Bottom - v.Bottom) - y
-	if r, _, e := pSetWindowPos.Call(h, 0, uintptr(x), uintptr(y), uintptr(cx), uintptr(cy), 0); r == 0 {
+	if r, _, e := pSetWindowPos.Call(h, 0, uintptr(x), uintptr(y), uintptr(cx), uintptr(cy), 0x10); r == 0 { // SWP_NOACTIVATE
 		return fmt.Errorf("SetWindowPos %#x (elevated app?): %w", h, e)
 	}
 	if r, _, _ := pSetForeground.Call(h); r == 0 {

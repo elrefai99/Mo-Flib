@@ -1,4 +1,4 @@
-# Mo-Filb (early build, not yet verified on Windows)
+# Mo-Filb
 
 Needs 64-bit Windows and Go.
 
